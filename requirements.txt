@@ -1,0 +1,8 @@
+fastapi
+uvicorn[standard]
+openai
+google-genai
+groq
+python-dotenv
+pydantic
+python-multipart
