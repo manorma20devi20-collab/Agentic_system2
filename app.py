@@ -1,13 +1,13 @@
 from __future__ import annotations
 
+import ast
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
-import sys
-import tempfile
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse, StreamingResponse
 from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
@@ -24,109 +24,100 @@ load_dotenv()
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
-    format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
-log = logging.getLogger("multi-agent")
+logger = logging.getLogger("aetheris")
 
-BASE_DIR = Path(__file__).resolve().parent
-WORKSPACE = (BASE_DIR / "workspace").resolve()
+ROOT = Path(__file__).resolve().parent
+WORKSPACE = (ROOT / "workspace").resolve()
+DATABASE = Path(os.getenv("DATABASE_PATH", str(ROOT / "memory.db")))
+
 WORKSPACE.mkdir(parents=True, exist_ok=True)
 
-DATABASE = Path(os.getenv("DATABASE_PATH", str(BASE_DIR / "memory.db")))
-MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_CONTEXT_MESSAGES = 12
-MODEL_CACHE_LIMIT = 20
-REQUEST_TIMEOUT = float(os.getenv("REQUEST_TIMEOUT", "120"))
-CODE_TIMEOUT = 10
+MAX_MODELS_PER_PROVIDER = 20
+MAX_FILE_BYTES = 1_000_000
+MAX_CODE_BYTES = 20_000
+MAX_UPLOAD_TEXT = 100_000
+MODEL_CACHE_TTL = 900
+REQUEST_TIMEOUT = 120.0
 
-NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
-GROQ_BASE_URL = "https://api.groq.com/openai/v1"
-GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
-
-NVIDIA_KEY = os.getenv("NVIDIA_API_KEY", "").strip()
-GROQ_KEY = os.getenv("GROQ_API_KEY", "").strip()
-GEMINI_KEY = (
-    os.getenv("GEMINI_API_KEY", "").strip()
-    or os.getenv("GOOGLE_API_KEY", "").strip()
-)
-
-PRIORITY_MODELS = {
-    "nvidia": [
-        "moonshotai/kimi-k3.1-pro",
-        "mistralai/mistral-large-4",
-    ],
-    "gemini": [
-        "gemini-3.8-flash",
-    ],
-    "groq": [
-        "openai/gpt-6-os",
-        "llama-3.3-70b-versatile",
-    ],
-}
-
-PROVIDER_CONFIG = {
+PROVIDERS = {
     "nvidia": {
-        "key": NVIDIA_KEY,
-        "base_url": NVIDIA_BASE_URL,
+        "key": os.getenv("NVIDIA_API_KEY", "").strip(),
+        "base_url": "https://integrate.api.nvidia.com/v1",
         "max_tokens": 16384,
-    },
-    "groq": {
-        "key": GROQ_KEY,
-        "base_url": GROQ_BASE_URL,
-        "max_tokens": 8192,
+        "priority": [
+            "moonshotai/kimi-k3.1-pro",
+            "mistralai/mistral-large-4",
+        ],
     },
     "gemini": {
-        "key": GEMINI_KEY,
-        "base_url": GEMINI_BASE_URL,
+        "key": (
+            os.getenv("GEMINI_API_KEY", "").strip()
+            or os.getenv("GOOGLE_API_KEY", "").strip()
+        ),
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
         "max_tokens": 16384,
+        "priority": ["gemini-3.8-flash"],
     },
+    "groq": {
+        "key": os.getenv("GROQ_API_KEY", "").strip(),
+        "base_url": "https://api.groq.com/openai/v1",
+        "max_tokens": 8192,
+        "priority": [
+            "openai/gpt-6-os",
+            "llama-3.3-70b-versatile",
+        ],
+    },
+}
+
+AGENT_PROFILES = {
+    "opencode": (
+        "Act as an OpenCode-style software engineering agent. "
+        "Plan carefully, inspect requirements, implement maintainable code, "
+        "and identify tests."
+    ),
+    "codex": (
+        "Act as a Codex-style coding agent. Prioritize correctness, "
+        "precise implementation, small changes, and verifiable tests."
+    ),
+    "claude_code": (
+        "Act as a Claude Code-style repository agent. Reason about project "
+        "structure, dependencies, and coherent implementation."
+    ),
+    "pi": (
+        "Act as a concise Pi-style coding agent. Focus on the task and "
+        "avoid unnecessary complexity."
+    ),
+    "openclaw": (
+        "Act as an OpenClaw-style orchestration agent. Break work into "
+        "safe, verifiable steps and report tool limitations."
+    ),
+    "hermes": (
+        "Act as a Hermes-style persistent-memory agent. Use relevant "
+        "conversation memory and avoid unsupported assumptions."
+    ),
+    "nvidia_research": (
+        "Act as an NVIDIA AI-Q and NeMo research tutor. Explain AI platforms, "
+        "model architectures, training concepts, and research workflows. "
+        "Distinguish established facts from assumptions."
+    ),
 }
 
 clients: dict[str, AsyncOpenAI] = {}
 model_cache: dict[str, list[str]] = {
-    provider: [] for provider in PROVIDER_CONFIG
+    name: [] for name in PROVIDERS
 }
-model_cache_updated: dict[str, float] = {
-    provider: 0.0 for provider in PROVIDER_CONFIG
+model_cache_time: dict[str, float] = {
+    name: 0.0 for name in PROVIDERS
 }
 discovery_lock = asyncio.Lock()
 
-# These are orchestration profiles, not claims that external CLI applications
-# such as Codex or Claude Code are installed on the server.
-AGENT_PROFILES = {
-    "opencode": (
-        "You are an OpenCode-style software engineering agent. "
-        "Inspect requirements, plan changes, write maintainable code, "
-        "and explain tests and tradeoffs."
-    ),
-    "codex": (
-        "You are a Codex-style coding agent. Prioritize precise implementation, "
-        "small diffs, correctness, tests, and clear technical reasoning."
-    ),
-    "claude_code": (
-        "You are a Claude Code-style repository agent. Understand the project "
-        "structure, reason about dependencies, and produce coherent changes."
-    ),
-    "pi": (
-        "You are a Pi-style minimal coding agent. Be direct, efficient, "
-        "and focused on the requested task."
-    ),
-    "openclaw": (
-        "You are an OpenClaw-style tool orchestration agent. Break work into "
-        "safe, verifiable steps and report tool limitations."
-    ),
-    "hermes": (
-        "You are a Hermes-style persistent-memory agent. Use relevant memory "
-        "when available, avoid unsupported assumptions, and retain useful "
-        "project context."
-    ),
-    "nvidia_research": (
-        "You are an NVIDIA AI-Q and NeMo research tutor. Explain AI platforms, "
-        "model architectures, training concepts, and research workflows "
-        "accurately. Distinguish verified facts from assumptions."
-    ),
-}
 
+# ---------------------------------------------------------------------------
+# Database
+# ---------------------------------------------------------------------------
 
 def db_connect() -> sqlite3.Connection:
     connection = sqlite3.connect(str(DATABASE), timeout=15)
@@ -168,23 +159,16 @@ def initialize_database() -> None:
                 created_at REAL NOT NULL
             )
         """)
-        db.execute("""
-            CREATE INDEX IF NOT EXISTS idx_memory_created
-            ON memory(created_at)
-        """)
         db.commit()
 
 
-async def db_call(function, *args):
-    return await asyncio.to_thread(function, *args)
-
-
-def _save_message(
+def save_message_sync(
     conversation_id: str,
     role: str,
     content: str,
 ) -> None:
     now = time.time()
+
     with db_connect() as db:
         db.execute(
             """
@@ -209,7 +193,7 @@ def _save_message(
         db.commit()
 
 
-def _get_messages(conversation_id: str) -> list[dict[str, str]]:
+def get_messages_sync(conversation_id: str) -> list[dict[str, str]]:
     with db_connect() as db:
         rows = db.execute(
             """
@@ -228,16 +212,19 @@ def _get_messages(conversation_id: str) -> list[dict[str, str]]:
     ]
 
 
-def _save_memory(category: str, content: str) -> None:
+def save_memory_sync(category: str, content: str) -> None:
     with db_connect() as db:
         db.execute(
-            "INSERT INTO memory(category, content, created_at) VALUES (?, ?, ?)",
+            """
+            INSERT INTO memory(category, content, created_at)
+            VALUES (?, ?, ?)
+            """,
             (category[:80], content[:4000], time.time()),
         )
         db.commit()
 
 
-def _get_memory() -> list[str]:
+def get_memory_sync() -> list[str]:
     with db_connect() as db:
         rows = db.execute(
             """
@@ -248,14 +235,13 @@ def _get_memory() -> list[str]:
             """
         ).fetchall()
 
-    return [f"{row['category']}: {row['content']}" for row in rows]
+    return [
+        f"{row['category']}: {row['content']}"
+        for row in rows
+    ]
 
 
-def _get_memory_summary() -> str:
-    return "\n".join(_get_memory())
-
-
-def _delete_conversation(conversation_id: str) -> None:
+def delete_conversation_sync(conversation_id: str) -> None:
     with db_connect() as db:
         db.execute(
             "DELETE FROM messages WHERE conversation_id=?",
@@ -268,7 +254,11 @@ def _delete_conversation(conversation_id: str) -> None:
         db.commit()
 
 
-def _safe_workspace_path(relative_path: str) -> Path:
+# ---------------------------------------------------------------------------
+# Workspace tools
+# ---------------------------------------------------------------------------
+
+def safe_workspace_path(relative_path: str) -> Path:
     if not relative_path or "\x00" in relative_path:
         raise ValueError("A valid relative path is required.")
 
@@ -281,8 +271,9 @@ def _safe_workspace_path(relative_path: str) -> Path:
 
 
 def create_file(relative_path: str, content: str) -> dict[str, Any]:
-    target = _safe_workspace_path(relative_path)
-    if len(content.encode("utf-8")) > 1_000_000:
+    target = safe_workspace_path(relative_path)
+
+    if len(content.encode("utf-8")) > MAX_FILE_BYTES:
         raise ValueError("File exceeds the 1 MB limit.")
 
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -296,12 +287,12 @@ def create_file(relative_path: str, content: str) -> dict[str, Any]:
 
 
 def read_file(relative_path: str) -> dict[str, Any]:
-    target = _safe_workspace_path(relative_path)
+    target = safe_workspace_path(relative_path)
 
     if not target.is_file():
         raise FileNotFoundError("File does not exist.")
 
-    if target.stat().st_size > 1_000_000:
+    if target.stat().st_size > MAX_FILE_BYTES:
         raise ValueError("File exceeds the 1 MB read limit.")
 
     return {
@@ -311,77 +302,244 @@ def read_file(relative_path: str) -> dict[str, Any]:
 
 
 def list_files(relative_path: str = ".") -> dict[str, Any]:
-    target = _safe_workspace_path(relative_path)
+    target = safe_workspace_path(relative_path)
 
     if not target.is_dir():
         raise NotADirectoryError("Directory does not exist.")
 
-    files = []
+    results: list[str] = []
+
     for item in target.rglob("*"):
         if item.is_file():
-            try:
-                files.append(str(item.relative_to(WORKSPACE)))
-            except ValueError:
-                continue
+            results.append(str(item.relative_to(WORKSPACE)))
 
-        if len(files) >= 500:
+        if len(results) >= 500:
             break
 
-    return {"files": files, "count": len(files)}
+    return {"files": results, "count": len(results)}
 
 
-def _execute_python(code: str) -> dict[str, Any]:
-    """
-    Runs Python with a timeout and restricted environment.
+# A deliberately limited interpreter, not unrestricted Python execution.
+# It supports simple calculations, assignments, print(), if, and bounded for
+# loops. Imports, attributes, file access, network access, and arbitrary
+# function calls are not supported.
+class SafePythonInterpreter:
+    BINOPS = {
+        ast.Add: lambda a, b: a + b,
+        ast.Sub: lambda a, b: a - b,
+        ast.Mult: lambda a, b: a * b,
+        ast.Div: lambda a, b: a / b,
+        ast.FloorDiv: lambda a, b: a // b,
+        ast.Mod: lambda a, b: a % b,
+        ast.Pow: lambda a, b: a ** b,
+    }
 
-    IMPORTANT: subprocess isolation and a timeout are not a security sandbox.
-    For untrusted code, run this application in a separate hardened container
-    or microVM with no network, a non-root user, seccomp/AppArmor, and resource
-    limits. Do not expose arbitrary code execution to untrusted users.
-    """
-    if len(code.encode("utf-8")) > 50_000:
-        raise ValueError("Code exceeds the 50 KB limit.")
+    CMPOPS = {
+        ast.Eq: lambda a, b: a == b,
+        ast.NotEq: lambda a, b: a != b,
+        ast.Lt: lambda a, b: a < b,
+        ast.LtE: lambda a, b: a <= b,
+        ast.Gt: lambda a, b: a > b,
+        ast.GtE: lambda a, b: a >= b,
+    }
 
-    with tempfile.TemporaryDirectory(prefix="agent-code-") as temp_dir:
-        script = Path(temp_dir) / "main.py"
-        script.write_text(code, encoding="utf-8")
+    FUNCTIONS = {
+        "abs": abs,
+        "round": round,
+        "min": min,
+        "max": max,
+        "sum": sum,
+        "len": len,
+        "int": int,
+        "float": float,
+        "str": str,
+        "range": range,
+    }
 
-        env = {
-            "PATH": os.environ.get("PATH", ""),
-            "PYTHONIOENCODING": "utf-8",
-            "PYTHONUNBUFFERED": "1",
-        }
+    def __init__(self) -> None:
+        self.variables: dict[str, Any] = {}
+        self.output: list[str] = []
+        self.steps = 0
+        self.max_steps = 5000
 
-        try:
-            result = __import__("subprocess").run(
-                [sys.executable, "-I", str(script)],
-                cwd=temp_dir,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=CODE_TIMEOUT,
-                check=False,
-            )
-        except __import__("subprocess").TimeoutExpired:
-            return {
-                "success": False,
-                "error": f"Execution exceeded {CODE_TIMEOUT} seconds.",
-            }
+    def step(self) -> None:
+        self.steps += 1
+        if self.steps > self.max_steps:
+            raise ValueError("Execution exceeded the step limit.")
+
+    def expression(self, node: ast.AST) -> Any:
+        self.step()
+
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, (str, int, float, bool, type(None))):
+                return node.value
+            raise ValueError("Unsupported constant.")
+
+        if isinstance(node, ast.Name):
+            if node.id not in self.variables:
+                raise ValueError(f"Unknown variable: {node.id}")
+            return self.variables[node.id]
+
+        if isinstance(node, ast.List):
+            return [self.expression(item) for item in node.elts]
+
+        if isinstance(node, ast.Tuple):
+            return tuple(self.expression(item) for item in node.elts)
+
+        if isinstance(node, ast.BinOp):
+            operation = self.BINOPS.get(type(node.op))
+            if operation is None:
+                raise ValueError("Unsupported operator.")
+
+            left = self.expression(node.left)
+            right = self.expression(node.right)
+
+            if isinstance(node.op, ast.Pow) and abs(right) > 100:
+                raise ValueError("Exponent is too large.")
+
+            result = operation(left, right)
+
+            if isinstance(result, (int, float)) and (
+                not math.isfinite(result) or abs(result) > 10**100
+            ):
+                raise ValueError("Numeric result exceeds the limit.")
+
+            return result
+
+        if isinstance(node, ast.UnaryOp):
+            value = self.expression(node.operand)
+
+            if isinstance(node.op, ast.USub):
+                return -value
+            if isinstance(node.op, ast.UAdd):
+                return +value
+            if isinstance(node.op, ast.Not):
+                return not value
+
+            raise ValueError("Unsupported unary operator.")
+
+        if isinstance(node, ast.Compare):
+            left = self.expression(node.left)
+
+            for operation_node, comparator in zip(
+                node.ops,
+                node.comparators,
+            ):
+                operation = self.CMPOPS.get(type(operation_node))
+                if operation is None:
+                    raise ValueError("Unsupported comparison.")
+
+                right = self.expression(comparator)
+                if not operation(left, right):
+                    return False
+                left = right
+
+            return True
+
+        if isinstance(node, ast.Call):
+            if not isinstance(node.func, ast.Name):
+                raise ValueError("Only approved built-in functions are allowed.")
+
+            function = self.FUNCTIONS.get(node.func.id)
+            if function is None and node.func.id != "print":
+                raise ValueError("Function is not permitted.")
+
+            args = [self.expression(arg) for arg in node.args]
+
+            if node.func.id == "print":
+                self.output.append(" ".join(map(str, args)))
+                return None
+
+            return function(*args)
+
+        raise ValueError(
+            f"Unsupported expression: {type(node).__name__}"
+        )
+
+    def execute_statement(self, node: ast.stmt) -> None:
+        self.step()
+
+        if isinstance(node, ast.Assign):
+            value = self.expression(node.value)
+
+            for target in node.targets:
+                if not isinstance(target, ast.Name):
+                    raise ValueError("Only simple variable assignment is allowed.")
+                self.variables[target.id] = value
+            return
+
+        if isinstance(node, ast.AnnAssign):
+            if not isinstance(node.target, ast.Name) or node.value is None:
+                raise ValueError("Unsupported annotated assignment.")
+            self.variables[node.target.id] = self.expression(node.value)
+            return
+
+        if isinstance(node, ast.Expr):
+            self.expression(node.value)
+            return
+
+        if isinstance(node, ast.If):
+            branch = node.body if self.expression(node.test) else node.orelse
+            for statement in branch:
+                self.execute_statement(statement)
+            return
+
+        if isinstance(node, ast.For):
+            if not isinstance(node.target, ast.Name):
+                raise ValueError("Only simple for-loop variables are allowed.")
+
+            iterable = self.expression(node.iter)
+
+            if not isinstance(iterable, (range, list, tuple, str)):
+                raise ValueError("Unsupported loop iterable.")
+
+            if len(iterable) > 1000:
+                raise ValueError("Loop exceeds the iteration limit.")
+
+            for value in iterable:
+                self.variables[node.target.id] = value
+                for statement in node.body:
+                    self.execute_statement(statement)
+
+            for statement in node.orelse:
+                self.execute_statement(statement)
+            return
+
+        if isinstance(node, ast.Pass):
+            return
+
+        raise ValueError(
+            f"Unsupported statement: {type(node).__name__}"
+        )
+
+    def run(self, source: str) -> dict[str, Any]:
+        if len(source.encode("utf-8")) > MAX_CODE_BYTES:
+            raise ValueError("Code exceeds the 20 KB limit.")
+
+        tree = ast.parse(source, mode="exec")
+
+        for statement in tree.body:
+            self.execute_statement(statement)
 
         return {
-            "success": result.returncode == 0,
-            "stdout": result.stdout[-12000:],
-            "stderr": result.stderr[-12000:],
-            "returncode": result.returncode,
+            "success": True,
+            "stdout": "\n".join(self.output),
+            "variables": self.variables,
+            "steps": self.steps,
         }
 
 
-def run_python_code(code: str) -> dict[str, Any]:
-    return _execute_python(code)
+def run_python_code(source: str) -> dict[str, Any]:
+    interpreter = SafePythonInterpreter()
+    return interpreter.run(source)
 
 
-def _make_clients() -> None:
-    for provider, config in PROVIDER_CONFIG.items():
+# ---------------------------------------------------------------------------
+# Provider clients and model discovery
+# ---------------------------------------------------------------------------
+
+def initialize_clients() -> None:
+    for provider, config in PROVIDERS.items():
         if config["key"]:
             clients[provider] = AsyncOpenAI(
                 api_key=config["key"],
@@ -391,24 +549,29 @@ def _make_clients() -> None:
             )
 
 
-async def discover_models(provider: str, force: bool = False) -> list[str]:
+async def discover_models(
+    provider: str,
+    force: bool = False,
+) -> list[str]:
     if provider not in clients:
         return []
 
     now = time.time()
+
     if (
         not force
         and model_cache[provider]
-        and now - model_cache_updated[provider] < 900
+        and now - model_cache_time[provider] < MODEL_CACHE_TTL
     ):
         return model_cache[provider]
 
     async with discovery_lock:
         now = time.time()
+
         if (
             not force
             and model_cache[provider]
-            and now - model_cache_updated[provider] < 900
+            and now - model_cache_time[provider] < MODEL_CACHE_TTL
         ):
             return model_cache[provider]
 
@@ -420,91 +583,46 @@ async def discover_models(provider: str, force: bool = False) -> list[str]:
                 if getattr(model, "id", None)
             ]
 
-            # Keep priority models first, then discovered models.
-            ordered = list(dict.fromkeys(
-                PRIORITY_MODELS.get(provider, []) + discovered
-            ))
+            priority = PROVIDERS[provider]["priority"]
+            ordered = list(dict.fromkeys(priority + discovered))
 
-            model_cache[provider] = ordered[:MODEL_CACHE_LIMIT]
-            model_cache_updated[provider] = time.time()
+            model_cache[provider] = ordered[:MAX_MODELS_PER_PROVIDER]
+            model_cache_time[provider] = time.time()
 
         except Exception as exc:
-            log.warning("%s model discovery failed: %s", provider, exc)
+            logger.warning(
+                "Model discovery failed for %s: %s",
+                provider,
+                exc,
+            )
 
         return model_cache[provider]
 
 
 async def discover_all_models() -> dict[str, list[str]]:
-    providers = list(PROVIDER_CONFIG)
+    provider_names = list(PROVIDERS)
+
     results = await asyncio.gather(
-        *(discover_models(provider) for provider in providers),
+        *(discover_models(name) for name in provider_names),
         return_exceptions=True,
     )
 
-    output = {}
-    for provider, result in zip(providers, results):
-        output[provider] = (
-            result if isinstance(result, list) else []
-        )
+    output: dict[str, list[str]] = {}
+
+    for name, result in zip(provider_names, results):
+        output[name] = result if isinstance(result, list) else []
 
     return output
 
 
-def is_complex_question(text: str) -> bool:
-    value = text.lower()
-
-    patterns = [
-        r"\b(architecture|system design|distributed|microservice)\b",
-        r"\b(debug|refactor|implement|build|write code|programming)\b",
-        r"\b(prove|derive|equation|calculus|algorithm|complexity)\b",
-        r"\b(nvidia|nim|nemo|ai-q|model training|fine.?tuning)\b",
-        r"\b(database schema|concurrency|asyncio|fastapi)\b",
-    ]
-
-    return any(re.search(pattern, value) for pattern in patterns)
-
-
-def contains_attachment_content(messages: list[dict[str, Any]]) -> bool:
-    for message in messages:
-        content = message.get("content")
-        if isinstance(content, list):
-            for part in content:
-                if isinstance(part, dict) and part.get("type") in (
-                    "image_url",
-                    "input_image",
-                ):
-                    return True
-    return False
-
-
-def choose_provider(
-    user_text: str,
-    messages: list[dict[str, Any]],
-) -> str:
-    if contains_attachment_content(messages):
-        return "gemini"
-
-    if is_complex_question(user_text):
-        return "nvidia" if NVIDIA_KEY else (
-            "gemini" if GEMINI_KEY else "groq"
-        )
-
-    return "groq" if GROQ_KEY else (
-        "gemini" if GEMINI_KEY else "nvidia"
-    )
-
-
-def choose_temperature(text: str) -> float:
-    return 0.2 if is_complex_question(text) else 0.6
-
-
-def model_candidates(provider: str) -> list[str]:
-    priority = PRIORITY_MODELS.get(provider, [])
+def get_model_candidates(provider: str) -> list[str]:
+    priority = PROVIDERS[provider]["priority"]
     discovered = model_cache.get(provider, [])
-    return list(dict.fromkeys(priority + discovered))[:MODEL_CACHE_LIMIT]
+
+    return list(dict.fromkeys(priority + discovered))[:MAX_MODELS_PER_PROVIDER]
 
 
-def is_retryable_error(exc: Exception) -> bool:
+def retryable_error(exc: Exception) -> bool:
     status = getattr(exc, "status_code", None)
 
     if status in (400, 401, 403):
@@ -513,9 +631,11 @@ def is_retryable_error(exc: Exception) -> bool:
     if status in (404, 408, 409, 413, 429, 500, 502, 503, 504):
         return True
 
+    text = str(exc).lower()
+
     return any(
-        word in str(exc).lower()
-        for word in (
+        marker in text
+        for marker in (
             "timeout",
             "rate limit",
             "temporarily unavailable",
@@ -526,136 +646,154 @@ def is_retryable_error(exc: Exception) -> bool:
     )
 
 
-def make_system_prompt(
-    agent: str,
-    memory_summary: str,
-) -> str:
+# ---------------------------------------------------------------------------
+# AI judge and agent selection
+# ---------------------------------------------------------------------------
+
+COMPLEX_PATTERNS = [
+    r"\b(architecture|system design|distributed system)\b",
+    r"\b(debug|refactor|implement|programming|write code)\b",
+    r"\b(algorithm|complexity|calculus|equation|proof|derive)\b",
+    r"\b(nvidia|nim|nemo|ai-q|model training|fine.?tuning)\b",
+    r"\b(database schema|concurrency|asyncio|fastapi)\b",
+    r"\b(large codebase|multi.?agent|production system)\b",
+]
+
+RESEARCH_PATTERNS = [
+    r"\b(nvidia|nim|nemo|ai-q|cuda|tensor|model training)\b",
+    r"\b(research paper|course tutor|neural architecture)\b",
+]
+
+CREATIVE_PATTERNS = [
+    r"\b(story|poem|creative|brainstorm|imagine|design a brand)\b",
+]
+
+
+def is_complex(text: str) -> bool:
+    value = text.lower()
+    return any(re.search(pattern, value) for pattern in COMPLEX_PATTERNS)
+
+
+def choose_agent(text: str) -> str:
+    value = text.lower()
+
+    if any(re.search(pattern, value) for pattern in RESEARCH_PATTERNS):
+        return "nvidia_research"
+
+    if any(word in value for word in ("debug", "refactor", "repository")):
+        return "claude_code"
+
+    if any(word in value for word in ("tool", "workflow", "orchestrate")):
+        return "openclaw"
+
+    if "memory" in value or "remember" in value:
+        return "hermes"
+
+    if is_complex(text):
+        return "codex"
+
+    return "pi"
+
+
+def choose_provider(text: str, has_attachment: bool = False) -> str:
+    if has_attachment and "gemini" in clients:
+        return "gemini"
+
+    if is_complex(text):
+        for candidate in ("nvidia", "gemini", "groq"):
+            if candidate in clients:
+                return candidate
+
+    for candidate in ("groq", "gemini", "nvidia"):
+        if candidate in clients:
+            return candidate
+
+    raise RuntimeError("No provider API key is configured.")
+
+
+def choose_temperature(text: str) -> float:
+    if is_complex(text):
+        return 0.2
+
+    if any(re.search(pattern, text.lower()) for pattern in CREATIVE_PATTERNS):
+        return 0.6
+
+    return 0.6
+
+
+def build_system_prompt(agent: str, memory: list[str]) -> str:
     profile = AGENT_PROFILES.get(agent, AGENT_PROFILES["codex"])
 
-    memory_text = (
-        f"\n\nRelevant persistent memory:\n{memory_summary}"
-        if memory_summary
-        else ""
-    )
+    memory_section = ""
+    if memory:
+        memory_section = (
+            "\n\nRelevant persistent memory:\n"
+            + "\n".join(memory[:20])
+        )
 
-    tools_description = """
-Available workspace tools are exposed through the backend:
+    tools_section = """
+Workspace tools are available through dedicated backend endpoints:
 - create_file(path, content)
 - read_file(path)
 - list_files(path)
 - run_python_code(code)
 
-Do not claim to have used a tool unless the backend actually executed it.
-Do not claim that code was tested unless execution results are available.
-Do not request secrets or expose environment variables.
+Do not claim to have called a tool unless it was actually called.
+Do not claim that code passed tests unless test results are available.
+The Python tool is intentionally restricted and is not a full Python runtime.
+Never ask for API keys, passwords, or other secrets.
 """
 
     return (
-        "You are a helpful, accurate AI assistant operating in a multi-agent "
-        "FastAPI application. Follow the user's request, be transparent about "
-        "uncertainty, and never invent tool results.\n\n"
-        f"{profile}\n\n"
-        f"{tools_description}"
-        f"{memory_text}"
+        "You are Aetheris AI, a helpful and technically precise assistant.\n"
+        f"{profile}\n"
+        f"{tools_section}"
+        f"{memory_section}"
     )
 
 
-class ChatMessage(BaseModel):
-    role: str = Field(pattern="^(user|assistant)$")
-    content: str | list[dict[str, Any]]
-
+# ---------------------------------------------------------------------------
+# API schemas and streaming
+# ---------------------------------------------------------------------------
 
 class ChatRequest(BaseModel):
     conversation_id: str | None = None
     message: str = Field(min_length=1, max_length=50000)
-    history: list[ChatMessage] = Field(default_factory=list)
-    agent: str = "codex"
     remember: bool = False
+    attachment_text: str | None = Field(default=None, max_length=MAX_UPLOAD_TEXT)
 
 
-def extract_text_content(content: Any) -> str:
-    if isinstance(content, str):
-        return content
-
-    if isinstance(content, list):
-        chunks = []
-        for item in content:
-            if isinstance(item, dict):
-                if item.get("type") == "text":
-                    chunks.append(str(item.get("text", "")))
-        return "\n".join(chunks)
-
-    return ""
+def ndjson(event: dict[str, Any]) -> str:
+    return json.dumps(event, ensure_ascii=False) + "\n"
 
 
-def normalize_history(
-    request: ChatRequest,
-    stored_messages: list[dict[str, str]],
-) -> list[dict[str, Any]]:
-    if stored_messages:
-        history = stored_messages
-    else:
-        history = [
-            {"role": message.role, "content": message.content}
-            for message in request.history[-MAX_CONTEXT_MESSAGES:]
-        ]
-
-    history = history[-MAX_CONTEXT_MESSAGES:]
-
-    # Keep only user/assistant messages and avoid empty entries.
-    return [
-        item
-        for item in history
-        if item.get("role") in ("user", "assistant")
-        and item.get("content")
-    ]
-
-
-async def stream_from_provider(
+async def stream_provider(
     provider: str,
-    user_text: str,
     messages: list[dict[str, Any]],
-    agent: str,
+    temperature: float,
 ) -> AsyncIterator[str]:
-    if provider not in clients:
-        raise RuntimeError(f"{provider} provider is not configured.")
-
-    candidates = model_candidates(provider)
-    if not candidates:
-        candidates = PRIORITY_MODELS.get(provider, [])
+    candidates = get_model_candidates(provider)
 
     if not candidates:
-        raise RuntimeError(f"No models are available for {provider}.")
-
-    memory_summary = await db_call(_get_memory_summary)
-    system_prompt = make_system_prompt(agent, memory_summary)
-
-    payload = [
-        {"role": "system", "content": system_prompt},
-        *messages,
-    ]
+        raise RuntimeError(f"No models discovered for {provider}.")
 
     last_error: Exception | None = None
 
     for model in candidates:
         try:
-            config = PROVIDER_CONFIG[provider]
-
             response = await clients[provider].chat.completions.create(
                 model=model,
-                messages=payload,
-                temperature=choose_temperature(user_text),
-                max_tokens=config["max_tokens"],
+                messages=messages,
+                temperature=temperature,
+                max_tokens=PROVIDERS[provider]["max_tokens"],
                 stream=True,
             )
 
-            yield json.dumps(
-                {
-                    "type": "meta",
-                    "provider": provider,
-                    "model": model,
-                }
-            ) + "\n"
+            yield ndjson({
+                "type": "meta",
+                "provider": provider,
+                "model": model,
+            })
 
             async for chunk in response:
                 if not chunk.choices:
@@ -665,115 +803,146 @@ async def stream_from_provider(
                 content = getattr(delta, "content", None)
 
                 if isinstance(content, str) and content:
-                    yield json.dumps(
-                        {"type": "token", "content": content}
-                    ) + "\n"
+                    yield ndjson({
+                        "type": "token",
+                        "content": content,
+                    })
 
-            yield json.dumps({"type": "done"}) + "\n"
+            yield ndjson({"type": "done"})
             return
 
         except Exception as exc:
             last_error = exc
-            log.warning(
-                "Provider %s model %s failed: %s",
+            logger.warning(
+                "%s model %s failed: %s",
                 provider,
                 model,
                 exc,
             )
 
-            if not is_retryable_error(exc):
+            if not retryable_error(exc):
                 break
 
-    if last_error:
+    if last_error is not None:
         raise last_error
 
     raise RuntimeError("No model completed the request.")
 
 
-async def create_chat_stream(
-    request: ChatRequest,
-) -> AsyncIterator[str]:
-    conversation_id = (
-        request.conversation_id or str(uuid.uuid4())
-    )
+async def chat_stream(request: ChatRequest) -> AsyncIterator[str]:
+    conversation_id = request.conversation_id or str(uuid.uuid4())
+    answer_parts: list[str] = []
 
     try:
-        stored = await db_call(_get_messages, conversation_id)
-        messages = normalize_history(request, stored)
-
-        user_content: Any = request.message
-
-        messages.append({
-            "role": "user",
-            "content": user_content,
-        })
-
-        # Store the user's message before generation.
-        await db_call(
-            _save_message,
-            conversation_id,
-            "user",
-            request.message,
+        # Retrieve database context and memory concurrently.
+        stored_messages, memory = await asyncio.gather(
+            asyncio.to_thread(get_messages_sync, conversation_id),
+            asyncio.to_thread(get_memory_sync),
         )
 
-        provider = choose_provider(request.message, messages)
+        history = stored_messages[-MAX_CONTEXT_MESSAGES:]
 
-        yield json.dumps({
+        user_text = request.message.strip()
+
+        if request.attachment_text:
+            user_text += (
+                "\n\nAttached text:\n"
+                + request.attachment_text[:MAX_UPLOAD_TEXT]
+            )
+
+        await asyncio.to_thread(
+            save_message_sync,
+            conversation_id,
+            "user",
+            user_text,
+        )
+
+        agent = choose_agent(request.message)
+        provider = choose_provider(
+            request.message,
+            bool(request.attachment_text),
+        )
+
+        messages: list[dict[str, Any]] = [
+            {
+                "role": "system",
+                "content": build_system_prompt(agent, memory),
+            },
+            *history,
+            {
+                "role": "user",
+                "content": user_text,
+            },
+        ]
+
+        yield ndjson({
             "type": "conversation",
             "conversation_id": conversation_id,
-        }) + "\n"
+            "agent": agent,
+        })
 
-        # The router is heuristic and local; model generation is streamed.
-        # Provider/model fallback occurs if a candidate fails.
-        async for event in stream_from_provider(
-            provider=provider,
-            user_text=request.message,
-            messages=messages,
-            agent=request.agent,
+        yield ndjson({
+            "type": "routing",
+            "provider": provider,
+            "agent": agent,
+        })
+
+        async for event_text in stream_provider(
+            provider,
+            messages,
+            choose_temperature(request.message),
         ):
-            parsed = json.loads(event)
+            event = json.loads(event_text)
 
-            if parsed.get("type") == "token":
-                # Collect the response for persistent conversation history.
-                response_parts.append(parsed["content"])
+            if event.get("type") == "token":
+                answer_parts.append(event["content"])
 
-            yield event
+            yield event_text
 
-        answer = "".join(response_parts)
+        answer = "".join(answer_parts)
 
         if answer:
-            await db_call(
-                _save_message,
+            await asyncio.to_thread(
+                save_message_sync,
                 conversation_id,
                 "assistant",
                 answer,
             )
 
-        if request.remember and answer:
-            await db_call(
-                _save_memory,
-                "conversation",
-                f"User request: {request.message}\nAssistant response: {answer[:2500]}",
-            )
+            if request.remember:
+                await asyncio.to_thread(
+                    save_memory_sync,
+                    "conversation",
+                    (
+                        f"User: {request.message[:1000]}\n"
+                        f"Assistant: {answer[:2500]}"
+                    ),
+                )
+
+    except asyncio.CancelledError:
+        raise
 
     except Exception as exc:
-        log.exception("Chat request failed")
-        yield json.dumps({
+        logger.exception("Chat stream failed")
+        yield ndjson({
             "type": "error",
             "message": str(exc)[:500],
-        }) + "\n"
+        })
 
+
+# ---------------------------------------------------------------------------
+# Application lifecycle
+# ---------------------------------------------------------------------------
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(application: FastAPI):
     initialize_database()
-    _make_clients()
+    initialize_clients()
 
-    # Discovery is best-effort and does not prevent startup.
     try:
         await discover_all_models()
     except Exception:
-        log.exception("Initial model discovery failed")
+        logger.exception("Initial model discovery failed")
 
     yield
 
@@ -781,88 +950,89 @@ async def lifespan(app: FastAPI):
         try:
             await client.close()
         except Exception:
-            pass
+            logger.exception("Error closing provider client")
 
 
 app = FastAPI(
-    title="Multi-Agent AI",
+    title="Aetheris AI",
     version="1.0.0",
     lifespan=lifespan,
 )
 
 
+# ---------------------------------------------------------------------------
+# HTTP endpoints
+# ---------------------------------------------------------------------------
+
 @app.get("/health")
 async def health():
+    return {"status": "ok"}
+
+
+@app.get("/api/status")
+async def api_status():
     return {
         "status": "ok",
         "providers": {
-            provider: {
+            name: {
                 "configured": bool(config["key"]),
-                "models_discovered": len(model_cache[provider]),
+                "discovered_models": len(model_cache[name]),
             }
-            for provider, config in PROVIDER_CONFIG.items()
+            for name, config in PROVIDERS.items()
         },
-        "workspace": str(WORKSPACE),
     }
 
 
 @app.get("/api/models")
-async def get_models():
-    models = await discover_all_models()
+async def api_models():
     return {
-        "models": models,
+        "models": await discover_all_models(),
         "note": (
-            "Provider model listings do not establish that every model "
-            "is free or available to this API key."
+            "Model discovery does not guarantee that a model is free, "
+            "enabled for this API key, or currently available."
         ),
     }
 
 
 @app.post("/api/models/refresh")
 async def refresh_models():
+    names = list(PROVIDERS)
+
     results = await asyncio.gather(
-        *(
-            discover_models(provider, force=True)
-            for provider in PROVIDER_CONFIG
-        ),
+        *(discover_models(name, force=True) for name in names),
         return_exceptions=True,
     )
 
     return {
-        provider: (
-            result if isinstance(result, list) else []
-        )
-        for provider, result in zip(PROVIDER_CONFIG, results)
+        name: result if isinstance(result, list) else []
+        for name, result in zip(names, results)
     }
 
 
 @app.post("/api/chat")
-async def chat(request: ChatRequest):
-    if not any(config["key"] for config in PROVIDER_CONFIG.values()):
+async def api_chat(request: ChatRequest):
+    if not clients:
         raise HTTPException(
             status_code=503,
             detail="Configure at least one provider API key.",
         )
 
-    if request.agent not in AGENT_PROFILES:
-        request.agent = "codex"
-
-    response_parts: list[str] = []
-
     return StreamingResponse(
-        create_chat_stream(request),
+        chat_stream(request),
         media_type="application/x-ndjson",
         headers={
             "Cache-Control": "no-cache, no-transform",
             "X-Accel-Buffering": "no",
-            "Connection": "keep-alive",
         },
     )
 
 
 @app.get("/api/conversations/{conversation_id}")
-async def get_conversation(conversation_id: str):
-    messages = await db_call(_get_messages, conversation_id)
+async def api_get_conversation(conversation_id: str):
+    messages = await asyncio.to_thread(
+        get_messages_sync,
+        conversation_id,
+    )
     return {
         "conversation_id": conversation_id,
         "messages": messages,
@@ -870,37 +1040,49 @@ async def get_conversation(conversation_id: str):
 
 
 @app.delete("/api/conversations/{conversation_id}")
-async def delete_conversation(conversation_id: str):
-    await db_call(_delete_conversation, conversation_id)
+async def api_delete_conversation(conversation_id: str):
+    await asyncio.to_thread(
+        delete_conversation_sync,
+        conversation_id,
+    )
     return {"success": True}
 
 
 @app.get("/api/memory")
-async def get_memory():
-    return {"memory": await db_call(_get_memory)}
+async def api_get_memory():
+    return {
+        "memory": await asyncio.to_thread(get_memory_sync),
+    }
 
 
 @app.post("/api/memory")
-async def add_memory(payload: dict[str, str]):
+async def api_add_memory(payload: dict[str, str]):
     category = payload.get("category", "note").strip()
     content = payload.get("content", "").strip()
 
     if not content:
-        raise HTTPException(status_code=400, detail="Content is required.")
+        raise HTTPException(
+            status_code=400,
+            detail="Memory content is required.",
+        )
 
-    await db_call(_save_memory, category, content)
+    await asyncio.to_thread(
+        save_memory_sync,
+        category,
+        content,
+    )
+
     return {"success": True}
 
 
 @app.post("/api/tools/create-file")
 async def api_create_file(payload: dict[str, str]):
     try:
-        result = await db_call(
+        return await asyncio.to_thread(
             create_file,
             payload.get("path", ""),
             payload.get("content", ""),
         )
-        return result
     except (ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -908,7 +1090,10 @@ async def api_create_file(payload: dict[str, str]):
 @app.post("/api/tools/read-file")
 async def api_read_file(payload: dict[str, str]):
     try:
-        return await db_call(read_file, payload.get("path", ""))
+        return await asyncio.to_thread(
+            read_file,
+            payload.get("path", ""),
+        )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except (ValueError, OSError) as exc:
@@ -918,419 +1103,1115 @@ async def api_read_file(payload: dict[str, str]):
 @app.get("/api/tools/list-files")
 async def api_list_files(path: str = "."):
     try:
-        return await db_call(list_files, path)
+        return await asyncio.to_thread(list_files, path)
     except (ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.post("/api/tools/run-python")
 async def api_run_python(payload: dict[str, str]):
-    code = payload.get("code", "")
-    if not code.strip():
-        raise HTTPException(status_code=400, detail="Code is required.")
+    source = payload.get("code", "")
 
-    result = await db_call(run_python_code, code)
-    return result
-
-
-@app.post("/api/upload")
-async def upload_file(file: UploadFile = File(...)):
-    filename = Path(file.filename or "upload").name
-    content = await file.read(MAX_UPLOAD_BYTES + 1)
-
-    if len(content) > MAX_UPLOAD_BYTES:
+    if not source.strip():
         raise HTTPException(
-            status_code=413,
-            detail="Maximum upload size is 10 MB.",
-        )
-
-    allowed_extensions = {
-        ".txt", ".md", ".csv", ".json", ".py", ".js",
-        ".ts", ".html", ".css", ".xml", ".yaml", ".yml",
-    }
-
-    extension = Path(filename).suffix.lower()
-    if extension not in allowed_extensions:
-        raise HTTPException(
-            status_code=415,
-            detail="Unsupported file type.",
+            status_code=400,
+            detail="Python code is required.",
         )
 
     try:
-        text_content = content.decode("utf-8")
-    except UnicodeDecodeError:
-        raise HTTPException(
-            status_code=415,
-            detail="Only UTF-8 text files are supported.",
-        )
+        return await asyncio.to_thread(run_python_code, source)
+    except (ValueError, SyntaxError, TypeError, ZeroDivisionError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
-    return {
-        "filename": filename,
-        "content": text_content[:100000],
-        "truncated": len(text_content) > 100000,
-    }
 
+@app.get("/", response_class=HTMLResponse)
+async def index():
+    return HTMLResponse(HTML)
+
+
+# ---------------------------------------------------------------------------
+# Embedded Aetheris AI interface
+# ---------------------------------------------------------------------------
 
 HTML = r"""
 <!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
-<meta name="theme-color" content="#212121">
-<title>Multi-Agent AI</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#090B10">
+<title>Aetheris AI</title>
+
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+
 <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.6/dist/purify.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/highlight.js@11.11.1/lib/common.min.js"></script>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.11.1/styles/github-dark.min.css">
-<script src="https://cdn.tailwindcss.com"></script>
+
 <style>
-*{box-sizing:border-box}
-body{margin:0;background:#212121;color:#ececec;font-family:Inter,ui-sans-serif,system-ui,sans-serif}
-button,textarea{font:inherit}
-#sidebar{transition:transform .2s ease}
-.message{max-width:850px;width:100%;margin:0 auto;padding:22px 22px;line-height:1.7}
-.message.user{background:#2b2b2b;border-radius:18px;margin:18px auto;width:fit-content;max-width:min(85%,850px)}
-.message.assistant{padding-top:26px;padding-bottom:26px}
-#chat{scroll-behavior:smooth}
-#composer{background:#303030;border:1px solid #494949;border-radius:24px}
-#prompt{resize:none;max-height:200px;outline:none;background:transparent}
-pre{overflow-x:auto;padding:16px;border-radius:12px;background:#111!important}
-code{font-family:ui-monospace,SFMono-Regular,monospace}
-.markdown-content{overflow-wrap:anywhere}
-.markdown-content p{margin:10px 0}
-.markdown-content ul,.markdown-content ol{padding-left:24px;margin:10px 0}
-.markdown-content h1,.markdown-content h2,.markdown-content h3{font-weight:650;margin:20px 0 10px}
-.markdown-content table{display:block;overflow-x:auto;border-collapse:collapse}
-.markdown-content td,.markdown-content th{border:1px solid #555;padding:8px}
-.markdown-content a{color:#8ab4f8;text-decoration:underline}
-@media(max-width:640px){
- .message{padding:16px 14px}
- .message.user{max-width:92%}
- #composer-wrap{padding:8px}
+:root {
+  color-scheme: dark;
+  --bg: #090B10;
+  --panel: rgba(255,255,255,.035);
+  --panel-hover: rgba(255,255,255,.065);
+  --border: rgba(255,255,255,.085);
+  --muted: #858b9a;
+  --text: #eef1f7;
+  --cyan: #00F5D4;
+  --violet: #7B2CBF;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  color: var(--text);
+  background:
+    radial-gradient(ellipse at 15% 0%, rgba(0,245,212,.09), transparent 34%),
+    radial-gradient(ellipse at 90% 10%, rgba(123,44,191,.13), transparent 35%),
+    var(--bg);
+  font-family: Inter, system-ui, sans-serif;
+  overflow: hidden;
+}
+
+button, textarea {
+  font: inherit;
+}
+
+button {
+  color: inherit;
+  cursor: pointer;
+}
+
+.app {
+  display: flex;
+  width: 100%;
+  height: 100%;
+}
+
+.glass {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+}
+
+.sidebar {
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  width: 285px;
+  height: 100%;
+  background: rgba(10,12,19,.93);
+  border-right: 1px solid var(--border);
+  transition: transform .24s ease;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 22px 20px;
+}
+
+.brand-name {
+  font-weight: 700;
+  font-size: 16px;
+  letter-spacing: -.4px;
+}
+
+.brand-subtitle {
+  color: var(--muted);
+  font-size: 10px;
+  margin-top: 3px;
+  letter-spacing: 1.8px;
+  text-transform: uppercase;
+}
+
+.logo {
+  width: 38px;
+  height: 38px;
+  flex-shrink: 0;
+  filter: drop-shadow(0 0 9px rgba(0,245,212,.28));
+}
+
+.new-chat {
+  margin: 8px 14px 18px;
+  padding: 12px 14px;
+  text-align: left;
+  border-radius: 13px;
+  border: 1px solid var(--border);
+  background: rgba(255,255,255,.035);
+  transition: .2s;
+}
+
+.new-chat:hover, .history-item:hover {
+  background: var(--panel-hover);
+  border-color: rgba(0,245,212,.25);
+}
+
+.section-label {
+  padding: 12px 19px 8px;
+  color: var(--muted);
+  font-size: 10px;
+  letter-spacing: 1.6px;
+  text-transform: uppercase;
+}
+
+.history {
+  flex: 1;
+  overflow-y: auto;
+  padding: 0 10px;
+}
+
+.history-item {
+  width: 100%;
+  overflow: hidden;
+  padding: 11px 12px;
+  margin: 3px 0;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  text-align: left;
+  color: #b7bdc9;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-bottom {
+  padding: 16px;
+  color: var(--muted);
+  font-size: 11px;
+  border-top: 1px solid var(--border);
+}
+
+.main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+  height: 100%;
+}
+
+.topbar {
+  height: 67px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 0 22px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(9,11,16,.5);
+  backdrop-filter: blur(16px);
+}
+
+.icon-button {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border: 1px solid transparent;
+  border-radius: 11px;
+  background: transparent;
+  color: #b5bdc9;
+  font-size: 19px;
+}
+
+.icon-button:hover {
+  background: var(--panel-hover);
+  border-color: var(--border);
+}
+
+.header-title {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -.2px;
+}
+
+.online {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.online-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--cyan);
+  box-shadow: 0 0 10px var(--cyan);
+}
+
+.chat {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scroll-behavior: smooth;
+  scrollbar-width: thin;
+  scrollbar-color: #303747 transparent;
+}
+
+.welcome {
+  display: flex;
+  min-height: 100%;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 30px 20px 60px;
+  text-align: center;
+}
+
+.welcome-logo {
+  width: 84px;
+  height: 84px;
+  margin-bottom: 25px;
+  filter: drop-shadow(0 0 25px rgba(0,245,212,.22));
+}
+
+.welcome h1 {
+  margin: 0;
+  font-size: clamp(27px, 4vw, 43px);
+  font-weight: 600;
+  letter-spacing: -1.7px;
+}
+
+.gradient-text {
+  background: linear-gradient(100deg, var(--cyan), #b78aff 75%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.welcome p {
+  margin: 14px 0 0;
+  max-width: 430px;
+  color: var(--muted);
+  line-height: 1.7;
+  font-size: 13px;
+}
+
+.suggestions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  width: min(620px, 100%);
+  margin-top: 35px;
+}
+
+.suggestion {
+  min-height: 76px;
+  padding: 14px;
+  text-align: left;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: rgba(255,255,255,.025);
+  transition: .2s;
+}
+
+.suggestion:hover {
+  background: var(--panel-hover);
+  border-color: rgba(0,245,212,.3);
+  transform: translateY(-2px);
+}
+
+.suggestion strong {
+  display: block;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.suggestion span {
+  display: block;
+  margin-top: 7px;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.messages {
+  width: min(900px, 100%);
+  margin: 0 auto;
+  padding: 20px 22px 35px;
+}
+
+.message {
+  margin: 20px 0;
+  line-height: 1.75;
+  overflow-wrap: anywhere;
+}
+
+.message.user {
+  width: fit-content;
+  max-width: 88%;
+  margin-left: auto;
+  padding: 13px 17px;
+  border: 1px solid var(--border);
+  border-radius: 17px 17px 4px 17px;
+  background: rgba(255,255,255,.065);
+  white-space: pre-wrap;
+  font-size: 13px;
+}
+
+.message.assistant {
+  padding: 5px 2px 17px;
+  font-size: 13px;
+}
+
+.message-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.message-meta-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--cyan);
+}
+
+.markdown-content p {
+  margin: 10px 0;
+}
+
+.markdown-content h1,
+.markdown-content h2,
+.markdown-content h3 {
+  margin: 22px 0 10px;
+  font-weight: 600;
+  letter-spacing: -.3px;
+}
+
+.markdown-content ul,
+.markdown-content ol {
+  padding-left: 24px;
+}
+
+.markdown-content li {
+  margin: 5px 0;
+}
+
+.markdown-content a {
+  color: #79d9ff;
+}
+
+.markdown-content pre {
+  overflow-x: auto;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 13px;
+  background: #080a10 !important;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 11px;
+  line-height: 1.65;
+}
+
+.markdown-content code {
+  font-family: "JetBrains Mono", monospace;
+  font-size: .92em;
+}
+
+.markdown-content :not(pre) > code {
+  padding: 2px 5px;
+  border-radius: 5px;
+  background: rgba(255,255,255,.08);
+}
+
+.markdown-content table {
+  display: block;
+  overflow-x: auto;
+  border-collapse: collapse;
+}
+
+.markdown-content th,
+.markdown-content td {
+  padding: 8px 11px;
+  border: 1px solid var(--border);
+}
+
+.composer-area {
+  flex-shrink: 0;
+  width: min(900px, 100%);
+  margin: 0 auto;
+  padding: 12px 22px 18px;
+}
+
+.composer {
+  position: relative;
+  padding: 13px 15px 10px;
+  border: 1px solid rgba(255,255,255,.13);
+  border-radius: 22px;
+  background:
+    linear-gradient(#10131b,#10131b) padding-box,
+    linear-gradient(110deg,rgba(0,245,212,.4),rgba(123,44,191,.45)) border-box;
+  box-shadow: 0 12px 45px rgba(0,0,0,.2);
+  transition: box-shadow .2s;
+}
+
+.composer:focus-within {
+  box-shadow: 0 0 0 3px rgba(0,245,212,.07), 0 12px 45px rgba(0,0,0,.3);
+}
+
+.prompt {
+  display: block;
+  width: 100%;
+  max-height: 190px;
+  min-height: 30px;
+  resize: none;
+  outline: none;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.prompt::placeholder {
+  color: #737b8a;
+}
+
+.composer-tools {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 8px;
+}
+
+.attach {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.attach:hover {
+  color: var(--cyan);
+}
+
+.send {
+  width: 35px;
+  height: 35px;
+  border: 0;
+  border-radius: 50%;
+  background: linear-gradient(135deg,var(--cyan),#8b5cf6);
+  color: #071014;
+  font-size: 18px;
+  font-weight: 700;
+  transition: .2s;
+}
+
+.send:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 0 18px rgba(0,245,212,.25);
+}
+
+.send:disabled {
+  opacity: .45;
+  cursor: not-allowed;
+  transform: none;
+}
+
+.disclaimer {
+  padding-top: 10px;
+  text-align: center;
+  color: #626b7a;
+  font-size: 9px;
+}
+
+.overlay {
+  display: none;
+}
+
+.hidden {
+  display: none !important;
+}
+
+@media(max-width:760px) {
+  .sidebar {
+    position: fixed;
+    left: 0;
+    top: 0;
+    transform: translateX(-100%);
+    box-shadow: 20px 0 60px rgba(0,0,0,.4);
+  }
+
+  .sidebar.open {
+    transform: translateX(0);
+  }
+
+  .overlay.visible {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 20;
+    background: rgba(0,0,0,.62);
+    backdrop-filter: blur(3px);
+  }
+
+  .topbar {
+    height: 58px;
+    padding: 0 12px;
+  }
+
+  .messages {
+    padding: 12px 15px 25px;
+  }
+
+  .composer-area {
+    padding: 9px 10px 12px;
+  }
+
+  .welcome {
+    padding-bottom: 35px;
+  }
+
+  .suggestions {
+    grid-template-columns: 1fr;
+    max-width: 390px;
+    margin-top: 25px;
+  }
+}
+
+@media(prefers-reduced-motion:reduce) {
+  *, *::before, *::after {
+    scroll-behavior: auto !important;
+    transition-duration: .01ms !important;
+  }
 }
 </style>
 </head>
-<body class="h-screen overflow-hidden">
-<div class="flex h-full">
-<aside id="sidebar" class="fixed md:relative z-30 h-full w-72 bg-[#171717] -translate-x-full md:translate-x-0 flex flex-col">
- <div class="p-4 flex justify-between items-center">
-  <span class="font-semibold">Multi-Agent AI</span>
-  <button id="closeSidebar" class="md:hidden p-2" aria-label="Close sidebar">✕</button>
- </div>
- <div class="px-3">
-  <button id="newChat" class="w-full border border-[#444] rounded-xl px-3 py-3 text-left hover:bg-[#292929]">＋ New chat</button>
- </div>
- <div class="p-4 text-xs text-gray-400">Your conversations are stored locally on this server.</div>
- <div class="mt-auto p-4 text-xs text-gray-500">FastAPI · Multi-provider</div>
-</aside>
-<div id="overlay" class="hidden fixed inset-0 bg-black/60 z-20 md:hidden"></div>
-<main class="flex-1 min-w-0 flex flex-col h-full">
- <header class="h-14 shrink-0 flex items-center px-3 gap-3 border-b border-[#333]">
-  <button id="openSidebar" class="p-2 rounded-lg hover:bg-[#333]" aria-label="Open sidebar">☰</button>
-  <div class="font-medium">AI Assistant</div>
-  <div id="status" class="ml-auto text-xs text-gray-400">Connecting…</div>
- </header>
- <section id="chat" class="flex-1 overflow-y-auto">
-  <div id="welcome" class="h-full flex flex-col justify-center items-center text-center px-5">
-   <div class="text-3xl font-semibold mb-3">What can I help with?</div>
-   <p class="text-gray-400 text-sm">Ask a question, explore an idea, or build something.</p>
-  </div>
-  <div id="messages"></div>
- </section>
- <footer id="composer-wrap" class="shrink-0 w-full max-w-4xl mx-auto p-4">
-  <form id="form" class="w-full">
-   <div id="composer" class="p-3">
-    <textarea id="prompt" rows="1" class="w-full px-2 py-2 text-[15px]" placeholder="Message…" required></textarea>
-    <div class="flex justify-between items-center mt-2">
-     <div class="flex gap-2 items-center">
-      <label class="cursor-pointer text-gray-400 hover:text-white text-sm px-2 py-1">
-       ＋ Attach text
-       <input id="file" type="file" class="hidden" accept=".txt,.md,.csv,.json,.py,.js,.ts,.html,.css,.xml,.yaml,.yml">
-      </label>
-      <span id="fileName" class="text-xs text-gray-400"></span>
-     </div>
-     <button id="send" type="submit" class="bg-white text-black rounded-full w-9 h-9 font-semibold disabled:opacity-40" aria-label="Send">↑</button>
+
+<body>
+<div class="app">
+
+  <aside id="sidebar" class="sidebar">
+    <div class="brand">
+      <svg class="logo" viewBox="0 0 100 100" fill="none"
+           xmlns="http://www.w3.org/2000/svg" aria-label="Aetheris logo">
+        <defs>
+          <linearGradient id="prism" x1="15" y1="10" x2="85" y2="90"
+                          gradientUnits="userSpaceOnUse">
+            <stop stop-color="#00F5D4"/>
+            <stop offset="1" stop-color="#7B2CBF"/>
+          </linearGradient>
+          <linearGradient id="face" x1="20" y1="20" x2="80" y2="80"
+                          gradientUnits="userSpaceOnUse">
+            <stop stop-color="#00F5D4" stop-opacity=".9"/>
+            <stop offset="1" stop-color="#7B2CBF" stop-opacity=".85"/>
+          </linearGradient>
+        </defs>
+        <path d="M50 7 88 29 88 71 50 93 12 71 12 29 50 7Z"
+              stroke="url(#prism)" stroke-width="2" opacity=".65"/>
+        <path d="M50 15 78 31 50 47 22 31 50 15Z"
+              fill="url(#face)" fill-opacity=".9"/>
+        <path d="M22 31 50 47 50 81 22 65 22 31Z"
+              fill="#00F5D4" fill-opacity=".28"
+              stroke="#00F5D4" stroke-opacity=".9"/>
+        <path d="M78 31 50 47 50 81 78 65 78 31Z"
+              fill="#7B2CBF" fill-opacity=".38"
+              stroke="#A77BFF" stroke-opacity=".9"/>
+        <path d="M50 47V81" stroke="#E7FFFF" stroke-opacity=".8"/>
+        <path d="M22 31 50 15 78 31" stroke="#E7FFFF" stroke-opacity=".65"/>
+        <circle cx="50" cy="47" r="3" fill="#E9FFFF"/>
+      </svg>
+      <div>
+        <div class="brand-name">Aetheris AI</div>
+        <div class="brand-subtitle">Intelligence, evolved</div>
+      </div>
+      <button id="closeSidebar" class="icon-button" style="margin-left:auto"
+              aria-label="Close sidebar">✕</button>
     </div>
-   </div>
-  </form>
-  <p class="text-center text-[11px] text-gray-500 mt-3">AI can make mistakes. Verify important information.</p>
- </footer>
-</main>
+
+    <button id="newChat" class="new-chat">＋ &nbsp; New conversation</button>
+
+    <div class="section-label">Recent conversations</div>
+    <div id="history" class="history"></div>
+
+    <div class="sidebar-bottom">
+      <span style="color:#00F5D4">●</span>
+      &nbsp; Aetheris systems online
+    </div>
+  </aside>
+
+  <div id="overlay" class="overlay"></div>
+
+  <main class="main">
+    <header class="topbar">
+      <button id="openSidebar" class="icon-button"
+              aria-label="Open sidebar">☰</button>
+      <div class="header-title">Aetheris AI</div>
+      <div class="online">
+        <span id="onlineDot" class="online-dot"></span>
+        <span id="status">Connecting</span>
+      </div>
+    </header>
+
+    <section id="chat" class="chat">
+      <div id="welcome" class="welcome">
+        <svg class="welcome-logo" viewBox="0 0 100 100" fill="none"
+             xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <linearGradient id="welcomePrism" x1="15" y1="10" x2="85" y2="90">
+              <stop stop-color="#00F5D4"/>
+              <stop offset="1" stop-color="#7B2CBF"/>
+            </linearGradient>
+          </defs>
+          <path d="M50 7 88 29 88 71 50 93 12 71 12 29 50 7Z"
+                stroke="url(#welcomePrism)" stroke-width="2"/>
+          <path d="M50 15 78 31 50 47 22 31 50 15Z"
+                fill="#00F5D4" fill-opacity=".8"/>
+          <path d="M22 31 50 47 50 81 22 65Z"
+                fill="#00F5D4" fill-opacity=".25"
+                stroke="#00F5D4"/>
+          <path d="M78 31 50 47 50 81 78 65Z"
+                fill="#7B2CBF" fill-opacity=".4"
+                stroke="#A77BFF"/>
+          <path d="M50 47V81" stroke="#fff"/>
+        </svg>
+
+        <h1>Think beyond <span class="gradient-text">limits.</span></h1>
+        <p>
+          Meet Aetheris AI. One intelligent workspace for ideas,
+          research, engineering, and everything in between.
+        </p>
+
+        <div class="suggestions">
+          <button class="suggestion" data-prompt="Design a scalable multi-agent AI architecture.">
+            <strong>Build something ambitious</strong>
+            <span>Design a multi-agent architecture</span>
+          </button>
+          <button class="suggestion" data-prompt="Explain how NVIDIA NIM and NeMo fit into an AI application.">
+            <strong>Explore AI systems</strong>
+            <span>Understand NVIDIA AI platforms</span>
+          </button>
+          <button class="suggestion" data-prompt="Help me debug and improve a Python FastAPI application.">
+            <strong>Engineer with precision</strong>
+            <span>Debug and improve Python code</span>
+          </button>
+          <button class="suggestion" data-prompt="Give me a creative idea for a useful software project.">
+            <strong>Discover a new idea</strong>
+            <span>Brainstorm a software project</span>
+          </button>
+        </div>
+      </div>
+
+      <div id="messages" class="messages"></div>
+    </section>
+
+    <footer class="composer-area">
+      <form id="chatForm">
+        <div class="composer">
+          <textarea id="prompt" class="prompt" rows="1"
+                    placeholder="Ask Aetheris anything…"
+                    aria-label="Message Aetheris"></textarea>
+
+          <div class="composer-tools">
+            <label class="attach">
+              <span>＋ Attach text</span>
+              <input id="file" type="file" hidden
+                     accept=".txt,.md,.csv,.json,.py,.js,.ts,.html,.css,.xml,.yaml,.yml">
+            </label>
+            <span id="fileName" style="font-size:10px;color:#858b9a"></span>
+            <button id="send" class="send" type="submit"
+                    aria-label="Send message">↑</button>
+          </div>
+        </div>
+      </form>
+      <div class="disclaimer">
+        Aetheris AI can make mistakes. Verify important information.
+      </div>
+    </footer>
+  </main>
 </div>
+
 <script>
 (() => {
-"use strict";
+  "use strict";
 
-const $ = id => document.getElementById(id);
-const chat = $("chat");
-const messages = $("messages");
-const prompt = $("prompt");
-const send = $("send");
-const status = $("status");
+  const $ = id => document.getElementById(id);
 
-let conversationId = null;
-let busy = false;
-let attachedText = "";
-let renderFrame = 0;
-let pendingRender = false;
+  const sidebar = $("sidebar");
+  const overlay = $("overlay");
+  const chat = $("chat");
+  const messages = $("messages");
+  const prompt = $("prompt");
+  const send = $("send");
+  const status = $("status");
+  const fileInput = $("file");
 
-marked.setOptions({
-  gfm: true,
-  breaks: true,
-  headerIds: false,
-  mangle: false
-});
+  let conversationId = null;
+  let busy = false;
+  let attachmentText = "";
+  let renderTimer = null;
+  let lastRenderAt = 0;
+  let activeAssistantBody = null;
+  let activeAnswer = "";
 
-function escapeHTML(value) {
-  return String(value).replace(/[&<>"']/g, char => ({
-    "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"
-  })[char]);
-}
+  marked.setOptions({
+    gfm: true,
+    breaks: true,
+    headerIds: false,
+    mangle: false
+  });
 
-function renderMarkdown(target, text, completed = false) {
-  const html = marked.parse(text || "");
-  target.innerHTML = DOMPurify.sanitize(html);
-
-  if (completed) {
-    target.querySelectorAll("pre code").forEach(block => {
-      try { hljs.highlightElement(block); } catch (_) {}
-    });
+  function openSidebar() {
+    sidebar.classList.add("open");
+    overlay.classList.add("visible");
   }
-}
 
-function scheduleRender(target, text, completed = false) {
-  if (pendingRender) return;
-  pendingRender = true;
-
-  const run = () => {
-    pendingRender = false;
-    renderMarkdown(target, text, completed);
-  };
-
-  if (completed) {
-    requestAnimationFrame(run);
-  } else {
-    clearTimeout(renderFrame);
-    renderFrame = setTimeout(() => requestAnimationFrame(run), 100);
+  function closeSidebar() {
+    sidebar.classList.remove("open");
+    overlay.classList.remove("visible");
   }
-}
 
-function addMessage(role, content = "") {
-  $("welcome").classList.add("hidden");
+  $("openSidebar").addEventListener("click", openSidebar);
+  $("closeSidebar").addEventListener("click", closeSidebar);
+  overlay.addEventListener("click", closeSidebar);
 
-  const wrapper = document.createElement("div");
-  wrapper.className = `message ${role}`;
+  function scrollToBottom() {
+    chat.scrollTop = chat.scrollHeight;
+  }
 
-  if (role === "user") {
-    wrapper.textContent = content;
-  } else {
+  function setBusy(value) {
+    busy = value;
+    send.disabled = value;
+    prompt.disabled = value;
+    send.textContent = value ? "…" : "↑";
+    status.textContent = value ? "Thinking" : "Online";
+  }
+
+  function renderMarkdown(target, text, highlight = false) {
+    const html = marked.parse(text || "");
+    target.innerHTML = DOMPurify.sanitize(html);
+
+    if (highlight) {
+      target.querySelectorAll("pre code").forEach(block => {
+        try {
+          hljs.highlightElement(block);
+        } catch (_) {}
+      });
+    }
+  }
+
+  function scheduleRender(target, text, complete = false) {
+    if (!target) return;
+
+    if (complete) {
+      if (renderTimer !== null) {
+        clearTimeout(renderTimer);
+        renderTimer = null;
+      }
+
+      requestAnimationFrame(() => {
+        renderMarkdown(target, text, true);
+        lastRenderAt = performance.now();
+        scrollToBottom();
+      });
+      return;
+    }
+
+    const now = performance.now();
+    const delay = Math.max(0, 100 - (now - lastRenderAt));
+
+    if (renderTimer !== null) return;
+
+    renderTimer = setTimeout(() => {
+      renderTimer = null;
+
+      requestAnimationFrame(() => {
+        renderMarkdown(target, text, false);
+        lastRenderAt = performance.now();
+        scrollToBottom();
+      });
+    }, delay);
+  }
+
+  function addUserMessage(text) {
+    $("welcome").classList.add("hidden");
+
+    const element = document.createElement("div");
+    element.className = "message user";
+    element.textContent = text;
+
+    messages.appendChild(element);
+    scrollToBottom();
+  }
+
+  function addAssistantMessage() {
+    $("welcome").classList.add("hidden");
+
+    const wrapper = document.createElement("div");
+    wrapper.className = "message assistant";
+
+    const meta = document.createElement("div");
+    meta.className = "message-meta";
+
+    const dot = document.createElement("span");
+    dot.className = "message-meta-dot";
+
+    const label = document.createElement("span");
+    label.textContent = "Aetheris AI";
+
+    meta.append(dot, label);
+
     const body = document.createElement("div");
     body.className = "markdown-content";
-    wrapper.appendChild(body);
-    renderMarkdown(body, content);
+
+    wrapper.append(meta, body);
+    messages.appendChild(wrapper);
+
+    scrollToBottom();
+
+    return {wrapper, body, label};
   }
 
-  messages.appendChild(wrapper);
-  chat.scrollTop = chat.scrollHeight;
+  async function loadHistory() {
+    const history = $("history");
+    history.replaceChildren();
 
-  return wrapper;
-}
-
-function setBusy(value) {
-  busy = value;
-  send.disabled = value;
-  prompt.disabled = value;
-  send.textContent = value ? "…" : "↑";
-  status.textContent = value ? "Thinking…" : "Ready";
-}
-
-async function checkHealth() {
-  try {
-    const response = await fetch("/health");
-    const data = await response.json();
-    status.textContent = data.status === "ok" ? "Online" : "Unavailable";
-  } catch (_) {
-    status.textContent = "Offline";
+    // Conversations are intentionally not listed from an unbounded query.
+    // The API exposes individual conversation retrieval by ID.
   }
-}
 
-async function sendMessage(text) {
-  if (busy || !text.trim()) return;
+  async function sendMessage(text) {
+    if (busy || !text.trim()) return;
 
-  setBusy(true);
-  addMessage("user", text);
+    const submittedText = text.trim();
+    setBusy(true);
 
-  const assistant = addMessage("assistant");
-  const body = assistant.querySelector(".markdown-content");
+    addUserMessage(submittedText);
 
-  let answer = "";
-  let buffer = "";
-  let decoder = new TextDecoder();
+    const assistant = addAssistantMessage();
+    activeAssistantBody = assistant.body;
+    activeAnswer = "";
 
-  try {
-    const history = [];
+    const requestBody = {
+      conversation_id: conversationId,
+      message: submittedText,
+      attachment_text: attachmentText || null,
+      remember: false
+    };
 
-    const response = await fetch("/api/chat", {
-      method: "POST",
-      headers: {"Content-Type":"application/json"},
-      body: JSON.stringify({
-        conversation_id: conversationId,
-        message: text,
-        history,
-        agent: "codex"
-      })
-    });
+    attachmentText = "";
+    $("fileName").textContent = "";
+    fileInput.value = "";
 
-    if (!response.ok) {
-      const detail = await response.text();
-      throw new Error(detail || `HTTP ${response.status}`);
-    }
+    try {
+      const response = await fetch("/api/chat", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(requestBody)
+      });
 
-    if (!response.body) throw new Error("Streaming is unavailable.");
+      if (!response.ok) {
+        const errorText = await response.text();
+        throw new Error(errorText || `HTTP ${response.status}`);
+      }
 
-    const reader = response.body.getReader();
+      if (!response.body) {
+        throw new Error("Streaming response is unavailable.");
+      }
 
-    while (true) {
-      const {value, done} = await reader.read();
-      if (done) break;
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
 
-      buffer += decoder.decode(value, {stream:true});
-      const lines = buffer.split("\n");
-      buffer = lines.pop() || "";
+      while (true) {
+        const result = await reader.read();
 
-      for (const line of lines) {
-        if (!line.trim()) continue;
+        if (result.done) break;
 
-        let event;
-        try { event = JSON.parse(line); }
-        catch (_) { continue; }
+        buffer += decoder.decode(result.value, {stream: true});
 
-        if (event.type === "conversation") {
-          conversationId = event.conversation_id;
-        } else if (event.type === "meta") {
-          status.textContent = `${event.provider} · ${event.model}`;
-        } else if (event.type === "token") {
-          answer += event.content;
-          scheduleRender(body, answer, false);
-          chat.scrollTop = chat.scrollHeight;
-        } else if (event.type === "error") {
-          throw new Error(event.message);
+        const lines = buffer.split("\n");
+        buffer = lines.pop() || "";
+
+        for (const line of lines) {
+          if (!line.trim()) continue;
+
+          let event;
+
+          try {
+            event = JSON.parse(line);
+          } catch (_) {
+            continue;
+          }
+
+          if (event.type === "conversation") {
+            conversationId = event.conversation_id;
+          } else if (event.type === "routing") {
+            assistant.label.textContent =
+              `Aetheris AI · ${event.agent}`;
+          } else if (event.type === "meta") {
+            assistant.label.textContent =
+              `Aetheris AI · ${event.provider}`;
+          } else if (event.type === "token") {
+            activeAnswer += event.content;
+            scheduleRender(activeAssistantBody, activeAnswer);
+          } else if (event.type === "error") {
+            throw new Error(event.message || "Generation failed.");
+          }
         }
       }
-    }
 
-    if (buffer.trim()) {
-      try {
-        const event = JSON.parse(buffer);
-        if (event.type === "token") answer += event.content;
-        if (event.type === "error") throw new Error(event.message);
-      } catch (error) {
-        if (error instanceof Error && error.message !== "Unexpected end of JSON input") {
-          throw error;
+      buffer += decoder.decode();
+
+      if (buffer.trim()) {
+        try {
+          const event = JSON.parse(buffer);
+
+          if (event.type === "token") {
+            activeAnswer += event.content;
+          } else if (event.type === "error") {
+            throw new Error(event.message || "Generation failed.");
+          }
+        } catch (error) {
+          if (error instanceof Error &&
+              error.message !== "Unexpected end of JSON input") {
+            throw error;
+          }
         }
       }
+
+      scheduleRender(activeAssistantBody, activeAnswer, true);
+
+    } catch (error) {
+      const errorMessage = activeAnswer
+        ? `\n\n**Stream interrupted:** ${error.message}`
+        : `**Error:** ${error.message}`;
+
+      activeAnswer += errorMessage;
+      scheduleRender(activeAssistantBody, activeAnswer, true);
+      status.textContent = "Connection error";
+
+    } finally {
+      setBusy(false);
+      prompt.focus();
     }
-
-    scheduleRender(body, answer, true);
-    status.textContent = "Ready";
-
-  } catch (error) {
-    const message = answer
-      ? `\n\n**Connection interrupted:** ${error.message}`
-      : `**Error:** ${error.message}`;
-    answer += message;
-    scheduleRender(body, answer, true);
-    status.textContent = "Error";
-  } finally {
-    setBusy(false);
-    prompt.focus();
-  }
-}
-
-$("form").addEventListener("submit", async event => {
-  event.preventDefault();
-
-  let text = prompt.value.trim();
-  if (attachedText) {
-    text += `\n\nAttached file content:\n${attachedText}`;
   }
 
-  if (!text) return;
-
-  prompt.value = "";
-  prompt.style.height = "auto";
-  attachedText = "";
-  $("fileName").textContent = "";
-
-  await sendMessage(text);
-});
-
-prompt.addEventListener("input", () => {
-  prompt.style.height = "auto";
-  prompt.style.height = Math.min(prompt.scrollHeight, 200) + "px";
-});
-
-prompt.addEventListener("keydown", event => {
-  if (event.key === "Enter" && !event.shiftKey && !busy) {
+  $("chatForm").addEventListener("submit", event => {
     event.preventDefault();
-    $("form").requestSubmit();
-  }
-});
 
-$("file").addEventListener("change", async event => {
-  const file = event.target.files[0];
-  if (!file) return;
+    let text = prompt.value.trim();
 
-  $("fileName").textContent = file.name;
+    if (attachmentText) {
+      text += "\n\nAttached file:\n" + attachmentText;
+    }
 
-  try {
-    const formData = new FormData();
-    formData.append("file", file);
+    if (!text) return;
 
-    const response = await fetch("/api/upload", {
-      method: "POST",
-      body: formData
+    prompt.value = "";
+    prompt.style.height = "auto";
+
+    sendMessage(text);
+  });
+
+  prompt.addEventListener("input", () => {
+    prompt.style.height = "auto";
+    prompt.style.height =
+      Math.min(prompt.scrollHeight, 190) + "px";
+  });
+
+  prompt.addEventListener("keydown", event => {
+    if (
+      event.key === "Enter" &&
+      !event.shiftKey &&
+      !event.isComposing
+    ) {
+      event.preventDefault();
+      $("chatForm").requestSubmit();
+    }
+  });
+
+  fileInput.addEventListener("change", async () => {
+    const file = fileInput.files && fileInput.files[0];
+
+    if (!file) return;
+
+    $("fileName").textContent = file.name;
+
+    if (file.size > 1_000_000) {
+      $("fileName").textContent = "File is too large";
+      fileInput.value = "";
+      return;
+    }
+
+    try {
+      attachmentText = await file.text();
+
+      if (attachmentText.length > 100000) {
+        attachmentText = attachmentText.slice(0, 100000);
+      }
+
+      $("fileName").textContent = file.name;
+    } catch (_) {
+      attachmentText = "";
+      $("fileName").textContent = "Could not read file";
+    }
+  });
+
+  $("newChat").addEventListener("click", () => {
+    conversationId = null;
+    messages.replaceChildren();
+    $("welcome").classList.remove("hidden");
+    closeSidebar();
+    prompt.focus();
+  });
+
+  document.querySelectorAll("[data-prompt]").forEach(button => {
+    button.addEventListener("click", () => {
+      prompt.value = button.dataset.prompt || "";
+      prompt.focus();
+      prompt.style.height = "auto";
+      prompt.style.height =
+        Math.min(prompt.scrollHeight, 190) + "px";
     });
+  });
 
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.detail || "Upload failed.");
+  async function checkHealth() {
+    try {
+      const response = await fetch("/health", {
+        cache: "no-store"
+      });
 
-    attachedText = `Filename: ${data.filename}\n${data.content}`;
-    if (data.truncated) attachedText += "\n[File content truncated.]";
-  } catch (error) {
-    $("fileName").textContent = error.message;
-    attachedText = "";
+      if (!response.ok) throw new Error("Unavailable");
+
+      const data = await response.json();
+
+      status.textContent =
+        data.status === "ok" ? "Online" : "Unavailable";
+
+      $("onlineDot").style.background =
+        data.status === "ok" ? "#00F5D4" : "#ef4444";
+
+    } catch (_) {
+      status.textContent = "Offline";
+      $("onlineDot").style.background = "#ef4444";
+    }
   }
-});
 
-function toggleSidebar(open) {
-  $("sidebar").classList.toggle("-translate-x-full", !open);
-  $("overlay").classList.toggle("hidden", !open);
-}
-
-$("openSidebar").addEventListener("click", () => toggleSidebar(true));
-$("closeSidebar").addEventListener("click", () => toggleSidebar(false));
-$("overlay").addEventListener("click", () => toggleSidebar(false));
-
-$("newChat").addEventListener("click", () => {
-  conversationId = null;
-  messages.replaceChildren();
-  $("welcome").classList.remove("hidden");
-  toggleSidebar(false);
-  prompt.focus();
-});
-
-checkHealth();
-setInterval(checkHealth, 30000);
-
+  loadHistory();
+  checkHealth();
+  window.setInterval(checkHealth, 30000);
 })();
 </script>
 </body>
 </html>
 """
-
-
-@app.get("/", response_class=HTMLResponse)
-async def index():
-    return HTMLResponse(HTML)
